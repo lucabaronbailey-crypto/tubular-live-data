@@ -1,0 +1,34 @@
+name: poll-trackernet
+
+on:
+  schedule:
+    - cron: "0 */3 * * *"     # a new run is queued every 3 hours; runs last ~5h50m and never overlap
+  workflow_dispatch:           # lets you start it by hand from the Actions tab
+
+concurrency:
+  group: poll
+  cancel-in-progress: false    # the queued run waits for the current one, so hand-over is seamless
+
+permissions:
+  contents: write
+
+jobs:
+  poll:
+    runs-on: ubuntu-latest
+    timeout-minutes: 358
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Git identity
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+      - name: Poll Trackernet
+        env:
+          TFL_APP_KEY_2: ${{ secrets.TFL_APP_KEY_2 }}
+          TFL_APP_KEY_3: ${{ secrets.TFL_APP_KEY_3 }}
+        run: python poller.py

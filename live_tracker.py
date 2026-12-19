@@ -62,6 +62,11 @@ STATION_ALIASES = {
     # ("Kings Cross St. P" needs no entry: a whole-word prefix of the name counts as a match)
 }
 
+# A live train is matched to a timetable run by LINE + TIMETABLE NUMBER + TRIP NUMBER (all three).
+# The WTT sometimes prints a letter after the number (324D, 74D); with this True that letter is ignored
+# so "324D" in the WTT matches SetNo "324" in Trackernet. Set False to demand an exact match.
+MATCH_IGNORE_TRAIN_SUFFIX = True
+NO_LONGER_LIVE_AFTER = 600  # seconds without a sighting before a train is labelled "no longer live"
 OT_SECONDS = 30            # within +/- this many seconds counts as "OT" (on time)
 REMOTE_TTL_TODAY = 45      # website: re-read today's saved snapshot at most this often (seconds)
 REMOTE_TTL_PAST = 3600     # ... and past dates this often
@@ -108,6 +113,14 @@ def wrapdiff(a, b):
     return (a - b + 43200) % 86400 - 43200
 
 
+def pretty_json(obj):
+    """Indented JSON where small inner objects/lists stay on one line (readable, not huge)."""
+    text = json.dumps(obj, indent=2, ensure_ascii=False)
+    collapse = lambda m: re.sub(r"\s*\n\s*", " ", m.group(0))
+    text = re.sub(r"\{[^{}\[\]]*\}", collapse, text)
+    return re.sub(r"\[[^{}\[\]]*\]", collapse, text)
+
+
 def fmt_delay(diff):
     """OT / 3L / 2E ; '-' when unknown."""
     if diff is None:
@@ -119,11 +132,12 @@ def fmt_delay(diff):
 
 
 def norm_train(no):
-    """WTT '324D' and Trackernet '324' compare equal; '000' (no number) never matches."""
+    """Timetable number used for matching ('' = no number, never matches)."""
     no = re.sub(r"[^0-9A-Za-z]", "", str(no or "")).upper()
-    digits = re.sub(r"[A-Z]+$", "", no)
-    digits = digits.lstrip("0")
-    return digits
+    if MATCH_IGNORE_TRAIN_SUFFIX:
+        no = re.sub(r"[A-Z]+$", "", no)
+    no = no.lstrip("0")
+    return no
 
 
 def norm_trip(trip):
@@ -153,42 +167,51 @@ LOC_BETWEEN = re.compile(r"^Between\s+(.+?)\s+and\s+(.+)$", re.I)
 LOC_DEPARTED = re.compile(r"^(?:Departed|Left|Leaving)\s+(.+?)(?:\s+Platform\s+\S+)?$", re.I)
 
 
-def parse_location(text):
-    """-> (kind, station_a, station_b, platform) with kind in at/approaching/between/departed."""
+def parse_location(text, raw=False):
+    """-> (kind, station_a, station_b, platform); kind is at/approaching/between/departed.
+    With raw=True the station names are returned as Trackernet spelt them."""
     text = (text or "").strip()
+    f = (lambda x: x.strip()) if raw else norm_name
     m = LOC_BETWEEN.match(text)
     if m:
-        return ("between", norm_name(m.group(1)), norm_name(m.group(2)), "")
+        return ("between", f(m.group(1)), f(m.group(2)), "")
     m = LOC_AT.match(text)
     if m:
-        return ("at", norm_name(m.group(1)), "", m.group(2) or "")
+        return ("at", f(m.group(1)), "", m.group(2) or "")
     m = LOC_APPROACH.match(text)
     if m:
-        return ("approaching", norm_name(m.group(1)), "", "")
+        return ("approaching", f(m.group(1)), "", "")
     m = LOC_DEPARTED.match(text)
     if m:
-        return ("departed", norm_name(m.group(1)), "", "")
+        return ("departed", f(m.group(1)), "", "")
     return None
 
 
-# --------------------------------------------------------------------------
-# Live state
-# --------------------------------------------------------------------------
 class LiveTrain:
     __slots__ = ("train_id", "date", "line_name", "set_no", "trip_no", "dest", "location", "loc",
-                 "last_obs", "wall", "passed", "seq", "first_wall")
+                 "last_obs", "wall", "passed", "seq", "first_wall", "names", "raw_set", "lcid",
+                 "leading_car", "dest_code", "input_dest", "first_obs", "tracks", "locs",
+                 "sightings", "nseen", "last_sig")
 
     def __init__(self, train_id, date, line_name, set_no, trip_no):
         self.train_id, self.date = train_id, date
         self.line_name, self.set_no, self.trip_no = line_name, set_no, trip_no
-        self.dest = ""
-        self.location = ""
+        self.raw_set = set_no
+        self.dest = self.location = self.lcid = self.leading_car = self.dest_code = self.input_dest = ""
         self.loc = None
-        self.last_obs = None          # Trackernet clock (secs since midnight) of the latest sighting
-        self.wall = time.time()
-        self.first_wall = self.wall
-        self.passed = {}              # station norm -> {"at": secs|None, "left": secs|None, "pfm": str}
+        self.last_obs = self.first_obs = None   # Trackernet clock (secs since midnight)
+        self.wall = self.first_wall = time.time()
+        self.passed = {}              # station norm -> {"at": secs|None, "left": secs|None, "pfm": str} (first-seen order)
+        self.names = {}               # station norm -> name as Trackernet spells it
+        self.tracks = []              # [clock text, track code, location] each time the track code changes
+        self.locs = []                # [clock text, location] each time the location changes
+        self.sightings = []           # everything Trackernet said, whenever something changed
+        self.nseen = 0
+        self.last_sig = None
         self.seq = 0                  # bumps whenever something changes (cache key)
+
+    def route_rows(self):
+        return [[self.names.get(k, k), v["at"], v["left"], v["pfm"]] for k, v in self.passed.items()]
 
 
 class _Snapshot:
@@ -198,6 +221,11 @@ class _Snapshot:
         self.passed = {k: dict(v) for k, v in lt.passed.items()}
         self.loc, self.location = lt.loc, lt.location
         self.last_obs, self.wall = lt.last_obs, lt.wall
+
+
+# attributes that identify a sighting; a new log entry is written only when one of them changes
+_SIG_KEYS = ("Location", "TrackCode", "Destination", "DestCode", "InputDest", "IsStalled",
+             "Direction", "TripNo", "SetNo", "LCID", "LeadingCarNo")
 
 
 class LiveTracker:
@@ -221,27 +249,30 @@ class LiveTracker:
         self.poll_log[endpoint] = (ok, message, time.time())
 
     def ingest(self, xml_bytes, endpoint=""):
-        """Parse one Trackernet PredictionDetailed response and update every train in it."""
+        """Parse one Trackernet PredictionDetailed response and record every train in it."""
         root = ET.fromstring(xml_bytes)
-        updates = 0
+        updates, cur, st, pl = 0, None, {}, {}
         with self._lock:
             date_str = service_date_now().isoformat()
             bucket = self._bucket(date_str)
-            for station in root.iter():
-                if not station.tag.endswith("}S") and station.tag != "S":
-                    continue
-                cur = parse_clock(station.attrib.get("CurTime", ""))
-                if cur is None:
-                    continue
-                for t in station.iter():
-                    if not (t.tag.endswith("}T") or t.tag == "T"):
-                        continue
-                    if self._update_train(bucket, date_str, t.attrib, cur):
+            for el in root.iter():                      # document order: S, then its P, then its T
+                tag = el.tag.rsplit("}", 1)[-1]
+                if tag == "S":
+                    cur = parse_clock(el.attrib.get("CurTime", ""))
+                    st = {"station_code": el.attrib.get("Code", ""), "station": el.attrib.get("N", ""),
+                          "feed_time": el.attrib.get("CurTime", ""), "message": el.attrib.get("Mess", "")}
+                    pl = {}
+                elif tag == "P":
+                    pl = {"platform": el.attrib.get("N", ""), "platform_num": el.attrib.get("Num", ""),
+                          "platform_track_code": el.attrib.get("TrackCode", ""),
+                          "next_train": el.attrib.get("NextTrain", "")}
+                elif tag == "T" and cur is not None:
+                    if self._update_train(bucket, date_str, el.attrib, cur, {**st, **pl}):
                         updates += 1
             self.last_ingest = time.time()
         return updates
 
-    def _update_train(self, bucket, date_str, a, cur):
+    def _update_train(self, bucket, date_str, a, cur, feed):
         train_id = a.get("TrainId", "").strip()
         line_name = LINE_CODE_TO_NAME.get(a.get("LN", "").strip().upper())
         set_no, trip = norm_train(a.get("SetNo", "")), norm_trip(a.get("TripNo", ""))
@@ -250,16 +281,35 @@ class LiveTracker:
         lt = bucket["trains"].get(train_id)
         if lt is None:
             lt = bucket["trains"][train_id] = LiveTrain(train_id, date_str, line_name, set_no, trip)
+            lt.first_obs, lt.raw_set = cur, a.get("SetNo", "").strip()
         # ignore a sighting older than one we already processed (same train in several feeds)
         if lt.last_obs is not None and -120 < wrapdiff(cur, lt.last_obs) < 0:
             return False
+        clock = feed.get("feed_time", "")
         loc_text = a.get("Location", "").strip()
-        loc = parse_location(loc_text)
+        loc, raw_loc = parse_location(loc_text), parse_location(loc_text, raw=True)
         changed = (loc_text != lt.location) or (trip != lt.trip_no)
+        lt.nseen += 1
         lt.trip_no, lt.dest = trip or lt.trip_no, a.get("Destination", "").strip()
+        lt.lcid, lt.leading_car = a.get("LCID", lt.lcid), a.get("LeadingCarNo", lt.leading_car)
+        lt.dest_code, lt.input_dest = a.get("DestCode", lt.dest_code), a.get("InputDest", lt.input_dest)
+        if loc_text != lt.location:
+            lt.locs.append([clock, loc_text])
+        track = a.get("TrackCode", "").strip()
+        if track and (not lt.tracks or lt.tracks[-1][1] != track):
+            lt.tracks.append([clock, track, loc_text])
+        sig = tuple(a.get(k, "") for k in _SIG_KEYS)
+        if sig != lt.last_sig:                         # keep the file size sane: log changes only
+            lt.last_sig = sig
+            lt.sightings.append({"t": clock, "feed": dict(feed), "trackernet": dict(a)})
+            changed = True
         lt.location, lt.loc, lt.last_obs, lt.wall = loc_text, loc, cur, time.time()
         if loc:
             kind, a_name, _b, pfm = loc
+            if kind == "at" and not pfm and feed.get("platform_num") and \
+                    names_match(norm_name(feed.get("station", "")), a_name):
+                pfm = feed["platform_num"]          # reported by that station's own platform feed
+            lt.names.setdefault(a_name, raw_loc[1])
             rec = lt.passed.setdefault(a_name, {"at": None, "left": None, "pfm": ""})
             if kind == "at" and rec["at"] is None:
                 rec["at"], rec["pfm"] = cur, pfm
@@ -277,39 +327,104 @@ class LiveTracker:
         runs.insert(0, lt)                     # most recently seen first
         return True
 
-    # ---- snapshot files (poller writes, website reads) ------------------------------------
+    # ---- files: compact snapshot (website) and full log (archive + poller resume) --------
     def export_day(self, date_str):
-        """One date as a compact JSON-able dict."""
+        """Compact snapshot the website downloads."""
         with self._lock:
             trains = [[t.train_id, t.line_name, t.set_no, t.trip_no, t.dest, t.location,
-                       t.last_obs, round(t.wall),
-                       {k: [v["at"], v["left"], v["pfm"]] for k, v in t.passed.items()}]
+                       t.last_obs, round(t.wall), t.route_rows(), t.raw_set]
                       for t in self._bucket(date_str)["trains"].values()]
-        return {"v": 1, "date": date_str, "updated": int(time.time()), "trains": trains}
+        return {"v": 2, "date": date_str, "updated": int(time.time()), "trains": trains}
 
-    def import_day(self, payload):
-        """Replace one date with a snapshot made by export_day."""
-        date_str, version = payload["date"], int(payload.get("updated", 0))
+    def export_full(self, date_str):
+        """Everything recorded for one date, one readable object per train."""
+        with self._lock:
+            trains = []
+            for t in sorted(self._bucket(date_str)["trains"].values(), key=lambda x: (x.first_wall, x.train_id)):
+                trains.append({
+                    "train_id": t.train_id, "line": t.line_name, "timetable_number": t.raw_set,
+                    "trip_number": t.trip_no, "match_key": f"{t.line_name} / {t.set_no} / {t.trip_no}",
+                    "lcid": t.lcid, "leading_car": t.leading_car, "destination": t.dest,
+                    "dest_code": t.dest_code, "input_dest": t.input_dest,
+                    "first_seen": fmt_clock(t.first_obs), "last_seen": fmt_clock(t.last_obs),
+                    "first_seen_epoch": round(t.first_wall), "last_seen_epoch": round(t.wall),
+                    "times_seen": t.nseen, "last_location": t.location,
+                    "route": [{"station": n, "arrived": fmt_clock(at) or None, "departed": fmt_clock(lf) or None,
+                               "platform": pf or None} for n, at, lf, pf in t.route_rows()],
+                    "track_codes": [{"t": c, "track_code": k, "location": loc} for c, k, loc in t.tracks],
+                    "locations": [{"t": c, "location": loc} for c, loc in t.locs],
+                    "sightings": list(t.sightings),
+                })
+        return {"v": 2, "date": date_str, "generated_epoch": int(time.time()),
+                "train_count": len(trains), "trains": trains}
+
+    def _build(self, date_str, items):
         trains, by_key = {}, {}
-        for (tid, line, set_no, trip, dest, loc, last_obs, wall, passed) in payload["trains"]:
-            lt = LiveTrain(tid, date_str, line, set_no, trip)
-            lt.dest, lt.location, lt.loc = dest or "", loc or "", parse_location(loc or "")
-            lt.last_obs, lt.wall, lt.first_wall, lt.seq = last_obs, wall or 0, wall or 0, version
-            lt.passed = {k: {"at": v[0], "left": v[1], "pfm": v[2]} for k, v in passed.items()}
-            trains[tid] = lt
-            by_key.setdefault((line, set_no, trip), []).append(lt)
+        for t in items:
+            trains[t.train_id] = t
+            by_key.setdefault((t.line_name, t.set_no, t.trip_no), []).append(t)
         for runs in by_key.values():
             runs.sort(key=lambda x: x.wall, reverse=True)       # newest first
         with self._lock:
             self.dates[date_str] = {"trains": trains, "by_key": by_key}
             self.progress_cache = {k: v for k, v in self.progress_cache.items() if k[2] != date_str}
 
+    def import_day(self, payload):
+        """Load a compact snapshot (website side)."""
+        date_str, version, items = payload["date"], int(payload.get("updated", 0)), []
+        for row in payload["trains"]:
+            tid, line, set_no, trip, dest, loc, last_obs, wall, route = row[:9]
+            lt = LiveTrain(tid, date_str, line, set_no, trip)
+            lt.raw_set = row[9] if len(row) > 9 else set_no
+            lt.dest, lt.location, lt.loc = dest or "", loc or "", parse_location(loc or "")
+            lt.last_obs, lt.wall, lt.first_wall, lt.seq = last_obs, wall or 0, wall or 0, version
+            for name, at, left, pfm in route:
+                k = norm_name(name)
+                lt.names[k] = name
+                lt.passed[k] = {"at": at, "left": left, "pfm": pfm}
+            items.append(lt)
+        self._build(date_str, items)
+
+    def import_full(self, payload):
+        """Resume from a full log (poller restarts / hand-over keep every detail)."""
+        date_str, items = payload["date"], []
+        for d in payload["trains"]:
+            lt = LiveTrain(d["train_id"], date_str, d["line"], norm_train(d["timetable_number"]), d["trip_number"])
+            lt.raw_set, lt.lcid, lt.leading_car = d["timetable_number"], d["lcid"], d["leading_car"]
+            lt.dest, lt.dest_code, lt.input_dest = d["destination"], d["dest_code"], d["input_dest"]
+            lt.first_obs, lt.last_obs = parse_clock(d["first_seen"]), parse_clock(d["last_seen"])
+            lt.first_wall, lt.wall, lt.nseen = d["first_seen_epoch"], d["last_seen_epoch"], d["times_seen"]
+            lt.location, lt.loc = d["last_location"], parse_location(d["last_location"])
+            for r in d["route"]:
+                k = norm_name(r["station"])
+                lt.names[k] = r["station"]
+                lt.passed[k] = {"at": parse_clock(r["arrived"] or ""), "left": parse_clock(r["departed"] or ""),
+                                "pfm": r["platform"] or ""}
+            lt.tracks = [[x["t"], x["track_code"], x["location"]] for x in d["track_codes"]]
+            lt.locs = [[x["t"], x["location"]] for x in d["locations"]]
+            lt.sightings = d["sightings"]
+            lt.last_sig = tuple(lt.sightings[-1]["trackernet"].get(k, "") for k in _SIG_KEYS) if lt.sightings else None
+            lt.seq = 1
+            items.append(lt)
+        self._build(date_str, items)
+
     # ---- lookups -----------------------------------------------------------------------------
+    def trains_for(self, date_str):
+        with self._lock:
+            return list(self._bucket(date_str)["trains"].values())
+
+    def get_train(self, date_str, train_id):
+        with self._lock:
+            return self._bucket(date_str)["trains"].get(train_id)
+
     def find_all(self, line_name, train_no, trip, date_str):
-        """Live trains seen on this date with this line / train number / trip (newest first)."""
+        """Live trains seen on this date with this line + timetable number + trip number."""
+        trip = norm_trip(trip)
+        if not trip or trip == "0":
+            return []                       # no trip number: never matched
         with self._lock:
             b = self._bucket(date_str)
-            return list(b["by_key"].get((line_name, norm_train(train_no), norm_trip(trip)), []))
+            return list(b["by_key"].get((line_name, norm_train(train_no), trip), []))
 
     def find(self, line_name, train_no, trip, date_str=None):
         runs = self.find_all(line_name, train_no, trip, date_str or service_date_now().isoformat())
